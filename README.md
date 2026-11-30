@@ -128,6 +128,8 @@ All operations return an `ImageHandle` for use in the `operations` pipeline.
 - `__construct(?string $tempDir = null)`
 - `setPathMapper(callable $mapper): void` — optional path/URL mapping callback
 - `process(string $imagePath, array $options = []): ImageInfo`
+- `hasSource(string $imagePath, bool $validateRaster = false): bool` — check the original, optionally inspect its raster header
+- `findCached(string $imagePath, array $options = []): ?ImageInfo` — inspect the exact current signature without generating files; never resolves a fallback
 
 #### Options
 
@@ -136,6 +138,7 @@ All operations return an `ImageHandle` for use in the `operations` pipeline.
 | outputDir  | string  | image path  | Where to write the output image                       |
 | outputExt  | string  | 'webp'      | Output image extension/format                         |
 | force      | bool    | false       | Overwrite output if it exists                         |
+| allowFallback | bool | true        | If false, require the original and propagate operation errors |
 | operations | array   | []          | List of `ImageHandle` operations                      |
 | fallback   | string  | null        | Fallback image path if source is missing              |
 

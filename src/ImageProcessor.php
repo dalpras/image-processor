@@ -55,8 +55,33 @@ final class ImageProcessor
         $this->resolved = [];
     }
 
+    /** Check the original, never the configured fallback. */
+    public function hasSource(string $imagePath, bool $validateRaster = false): bool
+    {
+        $path = $this->mapFilesystemPath($imagePath, self::PATH_SOURCE);
+        clearstatcache(true, $path);
+        return is_file($path) && is_readable($path) && (!$validateRaster || @getimagesize($path) !== false);
+    }
+
+    /** Read the exact current cache entry without creating directories or images. */
+    public function findCached(string $imagePath, array $options = []): ?ImageInfo
+    {
+        $imagePath = $this->mapFilesystemPath($imagePath, self::PATH_SOURCE);
+        clearstatcache(true, $imagePath);
+        if (!is_file($imagePath) || !is_readable($imagePath)) {
+            return null;
+        }
+        $outputExt = strtolower($options['outputExt'] ?? self::DEFAULT_IMAGE_FORMAT);
+        $outputDir = rtrim(
+            $this->mapFilesystemPath($options['outputDir'] ?? dirname($imagePath), self::PATH_OUTPUT_DIR),
+            DIRECTORY_SEPARATOR
+        );
+        $path = $this->cachePath($imagePath, $outputDir, $outputExt, $options['operations'] ?? []);
+        return $this->readCached($path);
+    }
+
     /**
-     * @param array{force?:bool,outputDir?:string,outputExt?:string,operations?:array,fallback?:string|null} $options
+     * @param array{force?:bool,allowFallback?:bool,outputDir?:string,outputExt?:string,operations?:array,fallback?:string|null} $options
      */
     public function process(string $imagePath, array $options = []): ImageInfo
     {
@@ -67,7 +92,15 @@ final class ImageProcessor
             DIRECTORY_SEPARATOR
         );
         $force     = (bool) ($options['force'] ?? false);
+        $allowFallback = (bool) ($options['allowFallback'] ?? true);
+        if (!$allowFallback || $force) {
+            clearstatcache(true, $imagePath);
+        }
         $ops       = $options['operations'] ?? [];
+
+        if (!$allowFallback && (!is_file($imagePath) || !is_readable($imagePath))) {
+            throw new RuntimeException('Original image is missing or unreadable');
+        }
 
         // The output directory is also needed by the generated blank fallback.
         if (!is_dir($outputDir) && !@mkdir($outputDir, 0777, true) && !is_dir($outputDir)) {
@@ -76,6 +109,9 @@ final class ImageProcessor
 
         // -------- 0. Fallback and blank logic --------
         if (!is_file($imagePath) || !is_readable($imagePath)) {
+            if (!$allowFallback) {
+                throw new RuntimeException('Original image is missing or unreadable');
+            }
             $fallback = $options['fallback'] ?? null;
             if ($fallback !== null && $fallback !== '') {
                 $fallback = $this->mapFilesystemPath($fallback, self::PATH_FALLBACK);
@@ -96,29 +132,21 @@ final class ImageProcessor
         }
 
         // ---------- 1. build a signature ----------
-        $srcMTime = @filemtime($imagePath) ?: 0;
-        $signatureData = [
-            'srcMTime' => $srcMTime,
-            'ops'      => self::normaliseOpsForHash($ops),
-            'format'   => $outputExt,
-            'quality'  => self::DEFAULT_COMPRESSION_QUALITY,
-        ];
-        $sig = substr(hash('sha256', json_encode($signatureData)), 0, 12);
-
-        $basename = pathinfo($imagePath, PATHINFO_FILENAME) . "-{$sig}.{$outputExt}";
-        $cachePath = $outputDir . DIRECTORY_SEPARATOR . $basename;
+        $cachePath = $this->cachePath($imagePath, $outputDir, $outputExt, $ops);
 
         // ---------- 2. fast-exit if perfect match exists ----------
         // The Colors XML references the same drawings for many products. Keep
         // resolved cache metadata in memory so repeated calls avoid filesystem
         // stat/getimagesize work during the same request or worker lifecycle.
-        if (!$force && isset($this->resolved[$cachePath])) {
+        if (!$force && $allowFallback && isset($this->resolved[$cachePath])) {
             return $this->resolved[$cachePath];
         }
 
-        if (!$force && is_file($cachePath)) {
-            [$w, $h] = @getimagesize($cachePath) ?: [0, 0];
-            return $this->resolved[$cachePath] = $this->imageInfo($cachePath, $w, $h);
+        if (!$force && ($cached = $this->readCached($cachePath)) !== null) {
+            if ($allowFallback) {
+                $this->resolved[$cachePath] = $cached;
+            }
+            return $cached;
         }
 
         // ---------- 3. create / overwrite ----------
@@ -132,6 +160,9 @@ final class ImageProcessor
             try {
                 $op($im);
             } catch (Throwable $th) {
+                if (!$allowFallback) {
+                    throw $th;
+                }
                 error_log($th->getMessage());
             }
         }
@@ -149,13 +180,63 @@ final class ImageProcessor
         }
 
         $im->stripImage();
-        $im->writeImage($cachePath);
+        // Publish atomically: prewarming and public requests may run concurrently.
+        $temporary = tempnam($outputDir, '.image-');
+        if ($temporary === false) {
+            throw new RuntimeException('Cannot create temporary image');
+        }
+        try {
+            // tempnam can fall back to the system temp directory; never publish
+            // across filesystems, and explicitly select the format without an extension.
+            if (dirname($temporary) !== realpath($outputDir)
+                || !$im->writeImage($outputExt . ':' . $temporary)
+                || !chmod($temporary, 0666 & ~umask())
+                || !rename($temporary, $cachePath)) {
+                throw new RuntimeException('Cannot publish processed image');
+            }
+        } finally {
+            if (is_file($temporary)) {
+                @unlink($temporary);
+            }
+        }
         $w = $im->getImageWidth();
         $h = $im->getImageHeight();
         $im->clear();
         unset($im);
 
-        return $this->resolved[$cachePath] = $this->imageInfo($cachePath, $w, $h);
+        $info = $this->imageInfo($cachePath, $w, $h);
+        if ($allowFallback) {
+            $this->resolved[$cachePath] = $info;
+        } else {
+            unset($this->resolved[$cachePath]);
+        }
+        return $info;
+    }
+
+    private function cachePath(string $imagePath, string $outputDir, string $outputExt, array $ops): string
+    {
+        $srcMTime = @filemtime($imagePath) ?: 0;
+        $signatureData = [
+            'srcMTime' => $srcMTime,
+            'ops'      => self::normaliseOpsForHash($ops),
+            'format'   => $outputExt,
+            'quality'  => self::DEFAULT_COMPRESSION_QUALITY,
+        ];
+        $sig = substr(hash('sha256', json_encode($signatureData)), 0, 12);
+
+        $basename = pathinfo($imagePath, PATHINFO_FILENAME) . "-{$sig}.{$outputExt}";
+        return $outputDir . DIRECTORY_SEPARATOR . $basename;
+    }
+
+    private function readCached(string $path): ?ImageInfo
+    {
+        clearstatcache(true, $path);
+        if (!is_file($path) || !is_readable($path)) {
+            return null;
+        }
+        $size = @getimagesize($path);
+        return $size && $size[0] > 0 && $size[1] > 0
+            ? $this->imageInfo($path, $size[0], $size[1]) : null;
     }
 
     private function mapFilesystemPath(string $value, string $context): string
